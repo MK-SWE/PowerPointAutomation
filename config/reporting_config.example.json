@@ -29,21 +29,27 @@
       "gl_file": "system_data/current period.xlsx",
       "gl_sheet": "Month",
       "opening_ytd_file": "system_data/current period.xlsx",
-      "opening_ytd_sheet": "Opening YTD"
+      "opening_ytd_sheet": "Opening YTD",
+      "opening_ytd_usd_file": "system_data/current_period.xlsx",
+      "opening_ytd_usd_sheet": "Opening YTD USD"
     },
     "compared": {
       "label": "Mar 2026",
       "gl_file": "system_data/compared period.xlsx",
       "gl_sheet": "Month",
       "opening_ytd_file": "system_data/compared period.xlsx",
-      "opening_ytd_sheet": "Opening YTD"
+      "opening_ytd_sheet": "Opening YTD",
+      "opening_ytd_usd_file": "system_data/compared_period.xlsx",
+      "opening_ytd_usd_sheet": "Opening YTD USD"
     },
     "budget": {
       "label": "Nov 2026",
       "gl_file": "system_data/budget.xlsx",
       "gl_sheet": "Month",
       "opening_ytd_file": "system_data/budget.xlsx",
-      "opening_ytd_sheet": "Opening YTD"
+      "opening_ytd_sheet": "Opening YTD",
+      "opening_ytd_usd_file": "system_data/budget_period.xlsx",
+      "opening_ytd_usd_sheet": "Opening YTD USD"
     }
   },
   "eight_sheet": {
