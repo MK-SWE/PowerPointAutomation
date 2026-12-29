@@ -34,6 +34,8 @@ import accounting_models.gl_rev_accounts as revenue_accounts
 import accounting_models.gl_cost_categories as cost_categories
 import accounting_models.gl_rev_categories as revenue_categories
 import accounting_models.financial_statement_models as statement_models
+from usd_rate_loader import get_month_rate, load_usd_rates
+from ytd_calculator import cumulative_ytd_usd, monthly_usd
 
 LOG = logging.getLogger("report_generation")
 ZERO = Decimal("0")
@@ -136,8 +138,9 @@ class PeriodSettings:
     gl_sheet: str | None
     opening_ytd_file: Path | None
     opening_ytd_sheet: str | None
+    opening_ytd_usd_file: Path | None
+    opening_ytd_usd_sheet: str | None
     month_usd_rate: Decimal
-    ytd_usd_rate: Decimal
 
 
 @dataclass
@@ -149,6 +152,9 @@ class PeriodData:
     opening_ytd_rows: list[GLRow] | None
     opening_ytd_index: dict[int, Decimal] | None
     opening_ytd_duplicates: list[GLRow]
+    opening_ytd_usd_rows: list[GLRow] | None
+    opening_ytd_usd_index: dict[int, Decimal] | None
+    opening_ytd_usd_duplicates: list[GLRow]
 
 
 def _norm(value: Any) -> str:
@@ -288,17 +294,23 @@ def _period_settings(
     key: str,
     raw: Mapping[str, Any],
     data_root: Path,
+    usd_rates: Mapping[str, Decimal],
 ) -> PeriodSettings:
     label = str(raw.get("label", "")).strip()
     gl_file_value = raw.get("gl_file")
     if not label or not gl_file_value:
         raise ValueError(f"periods.{key} requires both 'label' and 'gl_file'")
 
-    month_rate = _decimal(raw.get("month_usd_rate"), context=f"periods.{key}.month_usd_rate")
-    ytd_rate = _decimal(raw.get("ytd_usd_rate", raw.get("month_usd_rate")),
-                        context=f"periods.{key}.ytd_usd_rate")
-    if month_rate <= ZERO or ytd_rate <= ZERO:
-        raise ValueError(f"periods.{key}: exchange rates must be greater than zero")
+    month_rate = get_month_rate(dict(usd_rates), label)
+    opening_ytd_file = _path_from_data_root(data_root, raw.get("opening_ytd_file"))
+    opening_ytd_usd_file = _path_from_data_root(
+        data_root, raw.get("opening_ytd_usd_file")
+    )
+    opening_ytd_usd_sheet = raw.get("opening_ytd_usd_sheet")
+    if opening_ytd_usd_file is None and opening_ytd_usd_sheet:
+        opening_ytd_usd_file = opening_ytd_file or _path_from_data_root(
+            data_root, str(gl_file_value)
+        )
 
     return PeriodSettings(
         key=key,
@@ -306,10 +318,11 @@ def _period_settings(
         ytd_label=str(raw.get("ytd_label", f"YTD {label}")),
         gl_file=_path_from_data_root(data_root, str(gl_file_value)),  # type: ignore[arg-type]
         gl_sheet=raw.get("gl_sheet"),
-        opening_ytd_file=_path_from_data_root(data_root, raw.get("opening_ytd_file")),
+        opening_ytd_file=opening_ytd_file,
         opening_ytd_sheet=raw.get("opening_ytd_sheet"),
+        opening_ytd_usd_file=opening_ytd_usd_file,
+        opening_ytd_usd_sheet=opening_ytd_usd_sheet,
         month_usd_rate=month_rate,
-        ytd_usd_rate=ytd_rate,
     )
 
 
@@ -330,6 +343,23 @@ def load_period(settings: PeriodSettings, header_row: int = 1) -> PeriodData:
         )
         opening_index, opening_duplicates = first_match_index(opening_rows)
 
+    opening_usd_rows: list[GLRow] | None = None
+    opening_usd_index: dict[int, Decimal] | None = None
+    opening_usd_duplicates: list[GLRow] = []
+    if settings.opening_ytd_usd_file:
+        if not settings.opening_ytd_usd_sheet:
+            raise ValueError(
+                f"Period '{settings.key}' must configure opening_ytd_usd_sheet. "
+                "Previous YTD USD must be supplied explicitly; it cannot be "
+                "reconstructed by dividing the previous YTD EGP by the current rate."
+            )
+        opening_usd_rows = read_gl_rows(
+            settings.opening_ytd_usd_file,
+            sheet_name=settings.opening_ytd_usd_sheet,
+            header_row=header_row,
+        )
+        opening_usd_index, opening_usd_duplicates = first_match_index(opening_usd_rows)
+
     return PeriodData(
         settings=settings,
         month_rows=month_rows,
@@ -338,6 +368,9 @@ def load_period(settings: PeriodSettings, header_row: int = 1) -> PeriodData:
         opening_ytd_rows=opening_rows,
         opening_ytd_index=opening_index,
         opening_ytd_duplicates=opening_duplicates,
+        opening_ytd_usd_rows=opening_usd_rows,
+        opening_ytd_usd_index=opening_usd_index,
+        opening_ytd_usd_duplicates=opening_usd_duplicates,
     )
 
 
@@ -483,60 +516,93 @@ def _write_two_sheet_report(
     workbook.close()
 
 
+def _write_formula(ws: Any, address: str, formula: str) -> None:
+    """Write a formula to the generated copy; template formulas remain untouched."""
+    ws[address] = formula
+
+
 def _populate_financial_mapping(
     ws: Any,
     periods: Mapping[str, PeriodData],
     groups: Mapping[int, tuple[int, ...]],
     row_is_revenue: Mapping[int, bool],
 ) -> None:
-    # The template's three monthly input columns are current=B, budget=H,
-    # compared=N. All USD, subtotals, gross profit and net profit cells stay formulas.
-    monthly_column = {"current": "B", "budget": "H", "compared": "N"}
-    opening_columns = {"current": ("B", "C"), "budget": ("E", "F"), "compared": ("H", "I")}
-    rate_cells = {
-        "current": ("B2", "E2"),
-        "budget": ("H2", "K2"),
-        "compared": ("N2", "Q2"),
-    }
-    header_cells = {
-        "current": ("B4", "E4"),
-        "budget": ("H4", "K4"),
-        "compared": ("N4", "Q4"),
+    # Monthly source columns in the template: Current=B/C, Budget=H/I, Compared=N/O.
+    # Opening YTD balances are stored separately for each scenario. USD opening
+    # balances are already translated YTD USD; never divide opening EGP by a rate.
+    layout = {
+        "current": {
+            "month_egp": "B", "month_usd": "C",
+            "opening_egp": "B", "opening_usd": "C",
+            "ytd_egp": "E", "ytd_usd": "F",
+            "rate_cell": "B2", "month_label": "B4", "ytd_label": "E4",
+        },
+        "budget": {
+            "month_egp": "H", "month_usd": "I",
+            "opening_egp": "E", "opening_usd": "F",
+            "ytd_egp": "K", "ytd_usd": "L",
+            "rate_cell": "H2", "month_label": "H4", "ytd_label": "K4",
+        },
+        "compared": {
+            "month_egp": "N", "month_usd": "O",
+            "opening_egp": "H", "opening_usd": "I",
+            "ytd_egp": "Q", "ytd_usd": "R",
+            "rate_cell": "N2", "month_label": "N4", "ytd_label": "Q4",
+        },
     }
 
     for key, period in periods.items():
-        col = monthly_column[key]
-        for row_number, codes in groups.items():
-            amount = _sum_codes(period.month_index, codes)
-            if row_is_revenue[row_number]:
-                amount *= Decimal(str(periods[key].settings.__dict__.get(
-                    "revenue_multiplier", 1
-                )))
-            _write_cell(ws, f"{col}{row_number}", amount)
-
-        month_rate_cell, ytd_rate_cell = rate_cells[key]
-        _write_cell(ws, month_rate_cell, period.settings.month_usd_rate)
-        _write_cell(ws, ytd_rate_cell, period.settings.ytd_usd_rate)
-        month_label_cell, ytd_label_cell = header_cells[key]
-        _write_cell(ws, month_label_cell, period.settings.label)
-        _write_cell(ws, ytd_label_cell, period.settings.ytd_label)
-
+        cells = layout[key]
         if period.opening_ytd_index is None:
             raise ValueError(
-                f"Period '{key}' ({period.settings.label}) has no opening YTD GL data. "
-                "The eight-sheet template calculates YTD as current-month GL plus "
-                "opening YTD GL. Configure opening_ytd_file or opening_ytd_sheet."
+                f"Period '{key}' ({period.settings.label}) is missing previous-month "
+                "YTD EGP balances. Configure opening_ytd_file/opening_ytd_sheet."
+            )
+        if period.opening_ytd_usd_index is None:
+            raise ValueError(
+                f"Period '{key}' ({period.settings.label}) is missing previous-month "
+                "YTD USD balances. Configure opening_ytd_usd_file and "
+                "opening_ytd_usd_sheet. YTD USD must be accumulated from the prior "
+                "month; an average/current-period rate is not a valid substitute."
             )
 
-        egp_col, usd_col = opening_columns[key]
-        for report_row, opening_row in OPENING_YTD_ROWS.items():
-            codes = groups[report_row]
-            opening_egp = _sum_codes(period.opening_ytd_index, codes)
-            opening_usd = opening_egp / period.settings.ytd_usd_rate
-            _write_cell(ws, f"{egp_col}{opening_row}", opening_egp)
-            _write_cell(ws, f"{usd_col}{opening_row}", opening_usd)
+        _write_cell(ws, cells["rate_cell"], period.settings.month_usd_rate)
+        _write_cell(ws, cells["month_label"], period.settings.label)
+        _write_cell(ws, cells["ytd_label"], period.settings.ytd_label)
 
-    # The template has prior YTD headings in row 33, separated by period.
+        for report_row, codes in groups.items():
+            month_egp = _sum_codes(period.month_index, codes)
+            if row_is_revenue[report_row]:
+                month_egp *= Decimal("-1")
+            _write_cell(ws, f'{cells["month_egp"]}{report_row}', month_egp)
+
+            opening_egp = _sum_codes(period.opening_ytd_index, codes)
+            opening_usd = _sum_codes(period.opening_ytd_usd_index, codes)
+            opening_row = OPENING_YTD_ROWS[report_row]
+            _write_cell(ws, f'{cells["opening_egp"]}{opening_row}', opening_egp)
+            _write_cell(ws, f'{cells["opening_usd"]}{opening_row}', opening_usd)
+
+            # Monthly USD uses the selected month's rate. YTD USD then adds
+            # the current month USD to the prior month's cumulative USD.
+            month_usd_formula = (
+                f'={cells["month_egp"]}{report_row}/{cells["rate_cell"]}'
+            )
+            _write_formula(ws, f'{cells["month_usd"]}{report_row}', month_usd_formula)
+            _write_formula(
+                ws, f'{cells["ytd_egp"]}{report_row}',
+                f'={cells["month_egp"]}{report_row}+{cells["opening_egp"]}{opening_row}',
+            )
+            _write_formula(
+                ws, f'{cells["ytd_usd"]}{report_row}',
+                f'={cells["month_usd"]}{report_row}+{cells["opening_usd"]}{opening_row}',
+            )
+
+    # The template's YTD rate cells are for displaying an effective cumulative
+    # rate in the fuel variance analysis only; they are not used to calculate YTD USD.
+    _write_formula(ws, "E2", "=IFERROR(E14/F14,0)")
+    _write_formula(ws, "K2", "=IFERROR(K14/L14,0)")
+    _write_formula(ws, "Q2", "=IFERROR(Q14/R14,0)")
+
     _write_cell(ws, "B33", periods["current"].settings.ytd_label)
     _write_cell(ws, "E33", periods["budget"].settings.ytd_label)
     _write_cell(ws, "H33", periods["compared"].settings.ytd_label)
@@ -717,53 +783,37 @@ def _populate_expenses_and_wages(
     workbook: Any,
     periods: Mapping[str, PeriodData],
 ) -> None:
-    expense_ws = workbook["Expenses"]
+    # The Expenses sheet links directly to the YTD USD cells in
+    # FinancialStatementDetailMapping. Do not overwrite those template formulas.
     wage_ws = workbook["Wages"]
-
-    all_cost_codes = _all_code_set(_all_accounts(cost_accounts))
-    specifically_reported = {
-        code for accounts in EXPENSE_LINE_ACCOUNTS.values() for code in _account_codes(accounts)
-    }
-    other_expense_codes = tuple(sorted(all_cost_codes - specifically_reported))
-
     wage_groups = {
         5: _account_codes((cost_categories.CAT_CASH_WAGES,)),
         6: _account_codes((cost_categories.CAT_IN_KIND_BENEFITS,)),
         7: _account_codes((cost_categories.CAT_SOCIAL_INSURANCE,)),
     }
-    # Category objects expose GL accounts; flatten their codes without changing
-    # the category definitions in the existing model.
+
     for period_key, period in periods.items():
-        month_exp_col = EXPENSE_MONTH_COLS[period_key]
-        ytd_exp_col = EXPENSE_YTD_COLS[period_key]
-        for row, accounts in EXPENSE_LINE_ACCOUNTS.items():
-            codes = _account_codes(accounts)
-            month_usd = _period_cost(period, codes) / period.settings.month_usd_rate
-            ytd_usd = (
-                _period_cost(period, codes) + _period_cost(period, codes, opening=True)
-            ) / period.settings.ytd_usd_rate
-            _write_cell(expense_ws, f"{month_exp_col}{row}", month_usd)
-            _write_cell(expense_ws, f"{ytd_exp_col}{row}", ytd_usd)
-
-        other_month_usd = _period_cost(period, other_expense_codes) / period.settings.month_usd_rate
-        other_ytd_usd = (
-            _period_cost(period, other_expense_codes)
-            + _period_cost(period, other_expense_codes, opening=True)
-        ) / period.settings.ytd_usd_rate
-        _write_cell(expense_ws, f"{month_exp_col}11", other_month_usd)
-        _write_cell(expense_ws, f"{ytd_exp_col}11", other_ytd_usd)
-
+        if period.opening_ytd_index is None or period.opening_ytd_usd_index is None:
+            raise ValueError(
+                f"Period '{period_key}' requires previous-month YTD EGP and USD inputs."
+            )
         month_wage_col = WAGE_MONTH_COLS[period_key]
         ytd_wage_col = WAGE_YTD_COLS[period_key]
-        for row, codes in wage_groups.items():
-            month_egp = _period_cost(period, codes)
-            ytd_egp = month_egp + _period_cost(period, codes, opening=True)
-            _write_cell(wage_ws, f"{month_wage_col}{row}", month_egp)
-            _write_cell(wage_ws, f"{ytd_wage_col}{row}", ytd_egp)
 
-            month_usd = month_egp / period.settings.month_usd_rate
-            ytd_usd = ytd_egp / period.settings.ytd_usd_rate
-            _write_cell(wage_ws, f"{month_wage_col}{row + 9}", month_usd)
+        for row, codes in wage_groups.items():
+            month_egp = _sum_codes(period.month_index, codes)
+            opening_egp = _sum_codes(period.opening_ytd_index, codes)
+            opening_usd = _sum_codes(period.opening_ytd_usd_index, codes)
+            month_usd = monthly_usd(month_egp, period.settings.month_usd_rate)
+
+            # Keep the input EGP rows for the template's monthly conversion formulas.
+            _write_cell(wage_ws, f"{month_wage_col}{row}", month_egp)
+            _write_cell(wage_ws, f"{ytd_wage_col}{row}", opening_egp + month_egp)
+
+            # YTD USD is accumulated, not recalculated at an average rate.
+            ytd_usd = cumulative_ytd_usd(
+                opening_usd, month_egp, period.settings.month_usd_rate
+            )
             _write_cell(wage_ws, f"{ytd_wage_col}{row + 9}", ytd_usd)
 
 
@@ -782,9 +832,9 @@ def _update_eight_sheet_labels(workbook: Any, periods: Mapping[str, PeriodData])
     mapping = workbook["FinancialStatementDetailMapping"]
     # Set the period captions and FX cells. Formula cells are deliberately not changed.
     for address, value in {
-        "B2": current.month_usd_rate, "E2": current.ytd_usd_rate,
-        "H2": budget.month_usd_rate, "K2": budget.ytd_usd_rate,
-        "N2": compared.month_usd_rate, "Q2": compared.ytd_usd_rate,
+        "B2": current.month_usd_rate,
+        "H2": budget.month_usd_rate,
+        "N2": compared.month_usd_rate,
     }.items():
         _write_cell(mapping, address, value)
 
@@ -848,39 +898,42 @@ def _reconciliation_report(
 ) -> dict[str, Any]:
     month_unmapped = sorted(set(period.month_index) - known_codes)
     opening_unmapped = sorted(set(period.opening_ytd_index or {}) - known_codes)
+    opening_usd_unmapped = sorted(set(period.opening_ytd_usd_index or {}) - known_codes)
     summary = {
         "period": period.settings.key,
         "label": period.settings.label,
+        "month_usd_rate": str(period.settings.month_usd_rate),
         "month_rows": len(period.month_rows),
         "month_unique_gls": len(period.month_index),
         "month_duplicate_rows": len(period.month_duplicates),
         "month_unmapped_gls": month_unmapped,
-        "opening_ytd_rows": len(period.opening_ytd_rows or []),
-        "opening_ytd_duplicate_rows": len(period.opening_ytd_duplicates),
-        "opening_ytd_unmapped_gls": opening_unmapped,
+        "opening_ytd_egp_rows": len(period.opening_ytd_rows or []),
+        "opening_ytd_egp_duplicate_rows": len(period.opening_ytd_duplicates),
+        "opening_ytd_egp_unmapped_gls": opening_unmapped,
+        "opening_ytd_usd_rows": len(period.opening_ytd_usd_rows or []),
+        "opening_ytd_usd_duplicate_rows": len(period.opening_ytd_usd_duplicates),
+        "opening_ytd_usd_unmapped_gls": opening_usd_unmapped,
+        "ytd_usd_method": "previous_month_ytd_usd + current_month_egp / current_month_rate",
         "duplicate_policy": "first source occurrence wins (Excel XLOOKUP search_mode=1)",
         "unmapped_policy": "unmapped GLs are reported; they are not silently deleted from SAP input",
     }
 
     output_dir.mkdir(parents=True, exist_ok=True)
     details_path = output_dir / f"reconciliation_{period.settings.key}.csv"
-    duplicate_month = {row.gl for row in period.month_duplicates}
-    duplicate_ytd = {row.gl for row in period.opening_ytd_duplicates}
     with details_path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["Scope", "Source Row", "GL", "Amount", "Status"])
-        for row in period.month_rows:
-            status = "UNMAPPED" if row.gl in month_unmapped else (
-                "DUPLICATE_AFTER_FIRST" if row in period.month_duplicates else "MAPPED"
-            )
-            if status != "MAPPED":
-                writer.writerow(["Month", row.source_row, row.gl, str(row.amount), status])
-        for row in period.opening_ytd_rows or []:
-            status = "UNMAPPED" if row.gl in opening_unmapped else (
-                "DUPLICATE_AFTER_FIRST" if row in period.opening_ytd_duplicates else "MAPPED"
-            )
-            if status != "MAPPED":
-                writer.writerow(["Opening YTD", row.source_row, row.gl, str(row.amount), status])
+        for scope, rows, unmapped, duplicates in (
+            ("Month", period.month_rows, set(month_unmapped), period.month_duplicates),
+            ("Opening YTD EGP", period.opening_ytd_rows or [], set(opening_unmapped), period.opening_ytd_duplicates),
+            ("Opening YTD USD", period.opening_ytd_usd_rows or [], set(opening_usd_unmapped), period.opening_ytd_usd_duplicates),
+        ):
+            for row in rows:
+                status = "UNMAPPED" if row.gl in unmapped else (
+                    "DUPLICATE_AFTER_FIRST" if row in duplicates else "MAPPED"
+                )
+                if status != "MAPPED":
+                    writer.writerow([scope, row.source_row, row.gl, str(row.amount), status])
     summary["detail_csv"] = str(details_path)
     (output_dir / f"reconciliation_{period.settings.key}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -897,9 +950,21 @@ def run(config_path: Path) -> list[Path]:
     template_dir = (data_root / "templates").resolve()
     output_dir = (data_root / "output").resolve()
 
+    rate_settings = config.get("inputs", {}).get("usd_rates", {})
+    rate_file = _path_from_data_root(
+        data_root, rate_settings.get("file", "system_data/usd_rates.xlsx")
+    )
+    if not rate_file:
+        raise ValueError("Configure inputs.usd_rates.file in data/reporting_config.json")
+    usd_rates = load_usd_rates(
+        rate_file,
+        sheet_name=rate_settings.get("sheet"),
+        header_row=int(rate_settings.get("header_row", 1)),
+    )
+
     raw_periods = config.get("periods", {})
     period_settings = {
-        key: _period_settings(key, raw_periods[key], data_root)
+        key: _period_settings(key, raw_periods[key], data_root, usd_rates)
         for key in PERIOD_KEYS
     }
     header_row = int(config.get("input", {}).get("header_row", 1))
@@ -908,17 +973,18 @@ def run(config_path: Path) -> list[Path]:
         for key, settings in period_settings.items()
     }
 
-    # For a complete 8-sheet report, monthly GL and opening YTD GL are both needed.
+    # YTD USD must be supplied as the previous month's cumulative USD balance.
     missing_opening = [
-        key for key, period in periods.items() if period.opening_ytd_index is None
+        key for key, period in periods.items()
+        if period.opening_ytd_index is None or period.opening_ytd_usd_index is None
     ]
     if missing_opening:
         raise ValueError(
-            "The eight-sheet template calculates YTD as month GL + opening YTD GL. "
-            f"Opening YTD input is missing for: {', '.join(missing_opening)}. "
-            "Add an opening_ytd_file or opening_ytd_sheet for each period in "
-            "data/reporting_config.json. The two-sheet period workbooks can still "
-            "be generated independently."
+            "The eight-sheet report requires previous-month YTD balances in both EGP "
+            "and USD for each scenario. Configure opening_ytd_file/opening_ytd_sheet "
+            "and opening_ytd_usd_file/opening_ytd_usd_sheet for: "
+            f"{', '.join(missing_opening)}. Previous YTD USD must not be derived "
+            "by applying a current-month or average rate to YTD EGP."
         )
 
     kpi_settings = config.get("inputs", {}).get("kpis", {})
@@ -996,7 +1062,13 @@ def run(config_path: Path) -> list[Path]:
             key: {
                 "label": periods[key].settings.label,
                 "month_usd_rate": str(periods[key].settings.month_usd_rate),
-                "ytd_usd_rate": str(periods[key].settings.ytd_usd_rate),
+                "ytd_usd_method": (
+                    "previous_month_ytd_usd + current_month_usd"
+                ),
+                "previous_ytd_usd_source": str(
+                    periods[key].settings.opening_ytd_usd_file
+                ),
+                "previous_ytd_usd_sheet": periods[key].settings.opening_ytd_usd_sheet,
             }
             for key in PERIOD_KEYS
         },
