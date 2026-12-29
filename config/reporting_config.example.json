@@ -1,0 +1,58 @@
+{
+  "input": {
+    "header_row": 1
+  },
+  "templates": {
+    "two_sheet": "templates/financial analysis mapping.xlsx",
+    "eight_sheet": "templates/ppt slides prepair.xlsx"
+  },
+  "inputs": {
+    "usd_rates": {
+      "file": "system_data/usd_rates.xlsx",
+      "sheet": "Rates",
+      "header_row": 1
+    },
+    "kpis": {
+      "file": "system_data/KPIs.xlsx",
+      "sheet": "KPIs"
+    },
+    "fuel": {
+      "current_file": "system_data/fuel_current.xlsx",
+      "current_sheet": "Fuel",
+      "compared_file": "system_data/fuel_compared.xlsx",
+      "compared_sheet": "Fuel"
+    }
+  },
+  "periods": {
+    "current": {
+      "label": "Nov 2026",
+      "gl_file": "system_data/current period.xlsx",
+      "gl_sheet": "Month",
+      "opening_ytd_file": "system_data/current period.xlsx",
+      "opening_ytd_sheet": "Opening YTD"
+    },
+    "compared": {
+      "label": "Mar 2026",
+      "gl_file": "system_data/compared period.xlsx",
+      "gl_sheet": "Month",
+      "opening_ytd_file": "system_data/compared period.xlsx",
+      "opening_ytd_sheet": "Opening YTD"
+    },
+    "budget": {
+      "label": "Nov 2026",
+      "gl_file": "system_data/budget.xlsx",
+      "gl_sheet": "Month",
+      "opening_ytd_file": "system_data/budget.xlsx",
+      "opening_ytd_sheet": "Opening YTD"
+    }
+  },
+  "eight_sheet": {
+    "fee_split": {
+      "yr_codes": [],
+      "yq_codes": []
+    }
+  },
+  "outputs": {
+    "eight_sheet": "financial_kpi_report.xlsx"
+  }
+}
